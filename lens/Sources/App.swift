@@ -45,6 +45,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rebuildStatusMenu()
         registerHotKeys()
         if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
+        enableLaunchAtLoginByDefault()
+    }
+
+    private func enableLaunchAtLoginByDefault() {
+        let key = "launchAtLoginDefaultApplied"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        if SMAppService.mainApp.status != .enabled {
+            try? SMAppService.mainApp.register()
+        }
+        UserDefaults.standard.set(true, forKey: key)
     }
 
     func rebuildStatusMenu() {
