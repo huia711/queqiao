@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -14,19 +15,32 @@ ATOM = {"a": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/a
 USER_AGENT = "queqiao/0.2 (self-hosted paper translator)"
 MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024
 API_URL = "https://export.arxiv.org/api/query"
-# arXiv asks API clients to space out requests; all queries share this gate.
-API_INTERVAL = 1.0
+ABS_URL = "https://arxiv.org/abs/{}"
+# arXiv asks API clients to wait about 3 seconds between requests; all queries share this gate.
+API_INTERVAL = 3.0
 _api_lock = asyncio.Lock()
 _api_last = 0.0
-# A brief network drop (VPN switch, Wi-Fi roaming) should not fail a whole translation job.
-RETRY_DELAYS = (2, 5, 12)
+# A brief network drop or an arXiv rate limit (429/503) should not fail a whole translation job.
+RETRY_DELAYS = (3, 10, 25)
 RETRY_STATUS = {429, 500, 502, 503, 504}
+MAX_RETRY_AFTER = 60
+META_TAG = re.compile(r'<meta\s+(?:name|property)="([^"]+)"\s+content="([^"]*)"', re.IGNORECASE)
+PRIMARY_SUBJECT = re.compile(r'primary-subject">[^<]*\(([^()<]+)\)')
 
 
 def _retryable(exc: Exception) -> bool:
     if isinstance(exc, httpx.TransportError):
         return True
     return isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in RETRY_STATUS
+
+
+def _retry_delay(exc: Exception, default: float) -> float:
+    """Honour Retry-After from a rate-limited response, otherwise use the backoff schedule."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        value = exc.response.headers.get("retry-after", "")
+        if value.isdigit():
+            return min(max(int(value), default), MAX_RETRY_AFTER)
+    return default
 
 
 class ArxivError(RuntimeError):
@@ -95,18 +109,77 @@ async def api_query(client: httpx.AsyncClient, params: dict) -> tuple[list[dict]
         except (httpx.TransportError, httpx.HTTPStatusError) as exc:
             if delay is None or not _retryable(exc):
                 raise
-            await asyncio.sleep(delay)
+            await asyncio.sleep(_retry_delay(exc, delay))
     root = ET.fromstring(response.content)
     total_text = root.findtext("{http://a9.com/-/spec/opensearch/1.1/}totalResults") or "0"
     entries = [item for item in (parse_entry(entry) for entry in root.findall("a:entry", ATOM)) if item]
     return entries, int(total_text) if total_text.isdigit() else len(entries)
 
 
+def _abs_date(value: str) -> str:
+    return value.strip().replace("/", "-")[:10]
+
+
+def _abs_author(name: str) -> str:
+    """citation_author is "Last, First"; the API (and the rest of Queqiao) uses "First Last"."""
+    last, _, first = name.partition(",")
+    return " ".join(f"{first.strip()} {last.strip()}".split()) if first else " ".join(name.split())
+
+
+def parse_abs_page(page: str, requested: str) -> dict | None:
+    tags: dict[str, list[str]] = {}
+    for name, content in META_TAG.findall(page):
+        tags.setdefault(name.lower(), []).append(html.unescape(content))
+    title = " ".join((tags.get("citation_title") or [""])[0].split())
+    if not title:
+        return None
+    resolved = requested
+    for url in tags.get("og:url", []):
+        if "/abs/" in url:
+            candidate = parse_arxiv_id(url.split("/abs/", 1)[1])
+            if candidate and base_id(candidate) == base_id(requested):
+                resolved = candidate
+    primary = PRIMARY_SUBJECT.search(page)
+    published = _abs_date((tags.get("citation_date") or [""])[0])
+    return {
+        "arxiv_id": resolved,
+        "title": title,
+        "authors": [_abs_author(name) for name in tags.get("citation_author", [])],
+        "abstract": " ".join((tags.get("citation_abstract") or [""])[0].split()),
+        "published": published,
+        "updated": _abs_date((tags.get("citation_online_date") or [published])[0]),
+        "category": primary.group(1).strip() if primary else "",
+        "abs_url": f"https://arxiv.org/abs/{resolved}",
+    }
+
+
+async def fetch_abs_metadata(client: httpx.AsyncClient, arxiv_id: str) -> dict:
+    """Metadata from the abstract page, used when the export API is rate limited or down."""
+    for delay in (*RETRY_DELAYS, None):
+        try:
+            response = await client.get(ABS_URL.format(arxiv_id))
+            if response.status_code == 404:
+                raise ArxivError(f"未找到 arXiv 论文 {arxiv_id}")
+            response.raise_for_status()
+            break
+        except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+            if delay is None or not _retryable(exc):
+                raise
+            await asyncio.sleep(_retry_delay(exc, delay))
+    meta = parse_abs_page(response.text, arxiv_id)
+    if not meta:
+        raise ArxivError(f"无法从 arXiv 摘要页读取论文信息：{arxiv_id}")
+    return meta
+
+
 async def fetch_metadata(client: httpx.AsyncClient, arxiv_id: str) -> dict:
-    entries, _ = await api_query(client, {"id_list": arxiv_id, "max_results": 1})
-    if not entries:
-        raise ArxivError(f"未找到 arXiv 论文 {arxiv_id}")
-    return entries[0]
+    try:
+        entries, _ = await api_query(client, {"id_list": arxiv_id, "max_results": 1})
+    except httpx.HTTPError:
+        entries = []
+    if entries:
+        return entries[0]
+    return await fetch_abs_metadata(client, arxiv_id)
 
 
 async def fetch_many(client: httpx.AsyncClient, ids: list[str]) -> dict[str, dict]:
@@ -141,7 +214,7 @@ async def download(client: httpx.AsyncClient, url: str, dest: Path) -> str:
         except (httpx.TransportError, httpx.HTTPStatusError) as exc:
             if delay is None or not _retryable(exc):
                 raise
-            await asyncio.sleep(delay)
+            await asyncio.sleep(_retry_delay(exc, delay))
     raise ArxivError(f"下载失败：{url}")
 
 
