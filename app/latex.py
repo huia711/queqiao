@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Callable
 
-from .magpie import MagpieClient, MagpieError, get_cache
+from .magpie import MagpieClient, MagpieError, get_cache, is_refusal
 
 ProgressFn = Callable[[int, int], None]
 
@@ -1008,6 +1008,7 @@ class TranslationStats:
     translated: int = 0
     cached: int = 0
     failed: int = 0
+    refused: int = 0
     failures: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
@@ -1016,6 +1017,7 @@ class TranslationStats:
             "segments_translated": self.translated,
             "segments_cached": self.cached,
             "segments_failed": self.failed,
+            "segments_refused": self.refused,
             "failure_samples": self.failures[:8],
         }
 
@@ -1108,6 +1110,10 @@ async def translate_segments(
                 )
             except MagpieError as exc:
                 problem = f"请求失败：{exc}"
+                if is_refusal(exc):
+                    problem = "模型拒绝翻译这一段（内容安全过滤）"
+                    stats.refused += 1
+                    break
                 continue
             parsed = parse_reply(reply)
             output = parsed.get(1)
@@ -1130,7 +1136,10 @@ async def translate_segments(
         try:
             reply = await client.chat(prompt, body, use_cache=False)
         except MagpieError as exc:
-            if not exc.retryable:
+            # A model that is missing or misconfigured fails the whole job. A refusal of this one
+            # batch (e.g. a provider safety filter) only affects these segments: fall back to
+            # translating them one by one, keeping English where that is refused too.
+            if not exc.retryable and stats.translated == 0 and not is_refusal(exc):
                 raise
         parsed = parse_reply(reply)
         retry: list[tuple[Segment, str]] = []

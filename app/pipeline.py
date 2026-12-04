@@ -148,7 +148,11 @@ async def translate_latex_job(job: Job) -> None:
         sample = stats.failures[0] if stats.failures else "未知原因"
         raise MagpieError(f"没有任何段落翻译成功，请检查 Magpie 模型 {job.model} 是否可用（{sample[:200]}）", retryable=False)
     if stats.failed:
-        store.warn(job, f"{stats.failed} 个段落未通过格式校验，已保留英文原文")
+        refused = stats.refused
+        if refused:
+            store.warn(job, f"{refused} 个段落被模型 {job.model} 的内容安全过滤拒绝，已保留英文原文；可以换一个模型重新翻译")
+        if stats.failed - refused:
+            store.warn(job, f"{stats.failed - refused} 个段落未通过格式校验，已保留英文原文")
     store.update(job, stage="生成译文源码", progress=83)
     shutil.copytree(source_dir, build_dir)
     rendered = apply_translations(project, source_dir, build_dir)

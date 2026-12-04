@@ -24,6 +24,15 @@ class MagpieError(RuntimeError):
         self.retryable = retryable
 
 
+REFUSAL_HINTS = ("content_filter", "safety filter", "refused this request", "content policy", "content_policy")
+
+
+def is_refusal(exc: Exception) -> bool:
+    """The provider declined this particular input; other requests to the same model may work."""
+    text = str(exc).lower()
+    return any(hint in text for hint in REFUSAL_HINTS)
+
+
 @dataclass
 class Usage:
     prompt_tokens: int = 0
